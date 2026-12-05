@@ -2796,10 +2796,13 @@ def sigmoid_mul_kernel_npu(
     tl.store(y_ptr + y_off, out_data, mask=row_mask[:, None])
 
 
+_WELM_MK_SIGMOID_BLOCK_BY_ROWS = {24: 32, 48: 16, 96: 8, 192: 16}
+
+
 def inplace_sigmoid_mul_npu(
     x: torch.Tensor,
     y: torch.Tensor,
-    BLOCK_SIZE: int = 128,
+    BLOCK_SIZE: Optional[int] = None,
 ) -> None:
     cols = y.shape[-1]
     rows = y.numel() // cols
@@ -2811,6 +2814,11 @@ def inplace_sigmoid_mul_npu(
     x_flattened = x.view(rows, -1)
     y_flattened = y.view(rows, -1)
 
+    use_mk = use_welm_native_triton()
+    if BLOCK_SIZE is None:
+        # Only specialize the contiguous, 24-head WeLM decode buckets.
+        BLOCK_SIZE = _WELM_MK_SIGMOID_BLOCK_BY_ROWS.get(rows, 128) if use_mk else 128
+    compiler_options = {"compile_mode": "simd"} if use_mk else {}
     grid = (triton.cdiv(rows, BLOCK_SIZE),)
     sigmoid_mul_kernel_npu[grid](
         x_flattened,
@@ -2820,7 +2828,8 @@ def inplace_sigmoid_mul_npu(
         x_flattened.stride(0),
         y_flattened.stride(0),
         y_flattened.stride(1),
-        BLOCK_SIZE=BLOCK_SIZE
+        BLOCK_SIZE=BLOCK_SIZE,
+        **compiler_options,
     )
 
 

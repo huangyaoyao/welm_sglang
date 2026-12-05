@@ -5,7 +5,8 @@ import torch_npu
 import triton
 import triton.language as tl
 from megakernel._capture_access import record_launch
-from megakernel.native.welm.decode_pages_child import decode_pages_child
+from megakernel._device import get_device_properties
+from megakernel.native.welm.decode_pages_child import _page_number
 from megakernel.native.welm.oe_lookup_child import oe_lookup_child
 from megakernel.triton import native
 
@@ -16,7 +17,77 @@ from sglang.srt.layers.dp_attention import is_allocation_symmetric
 from sglang.srt.layers.quantization.unquant import UnquantizedEmbeddingMethod
 
 
-@native(child=decode_pages_child)
+def _decode_page_lanes(rows: int, columns: int, vectors: int) -> int:
+    # Keep adjacent tile writes on disjoint 32-byte int32 DMA granules.
+    old_lanes = max(8, min(512, triton.next_power_of_2(columns)))
+    slot_lanes = triton.next_power_of_2(rows)
+    if vectors <= 0 or slot_lanes > old_lanes:
+        return old_lanes
+    lanes_per_core = triton.cdiv(rows * columns, vectors)
+    return min(old_lanes, max(16, slot_lanes, triton.next_power_of_2(lanes_per_core)))
+
+
+@triton.jit
+def _gather_decode_pages(request_map, requests, mapping, row, positions, valid,
+                         STRIDE: tl.constexpr, MAP_SIZE: tl.constexpr, PAGE_SIZE: tl.constexpr):
+    request = tl.load(requests + row).to(tl.int64)
+    address = tl.where(valid, request * STRIDE + positions, 0)
+    loc = tl.where(valid, tl.load(request_map + address), 0).to(tl.int64)
+    mapped = tl.load(mapping + tl.where(loc < 0, loc + MAP_SIZE, loc)).to(tl.int64)
+    return _page_number(loc, PAGE_SIZE), tl.where(valid, _page_number(mapped, PAGE_SIZE), 0)
+
+
+@triton.jit
+def _decode_pages_child(
+    request_map, requests, lengths, write_slots, mapping, full_pages, swa_pages, swa_slots,
+    STRIDE: tl.constexpr, CONTEXT: tl.constexpr, MAP_SIZE: tl.constexpr,
+    ROWS: tl.constexpr, COLUMNS: tl.constexpr, PAGE_SIZE: tl.constexpr,
+    LANES: tl.constexpr, SLOT_LANES: tl.constexpr, tile_id, tile_count,
+):
+    lanes = tl.arange(0, LANES)
+    for tile in range(tile_id, tl.cdiv(ROWS * COLUMNS, LANES), tile_count):
+        first = tile * LANES
+        dest = first + lanes
+        in_table = dest < ROWS * COLUMNS
+        row0 = first // COLUMNS
+        if COLUMNS % LANES == 0:
+            row_local = True
+        else:
+            row_local = row0 == tl.minimum(first + LANES - 1, ROWS * COLUMNS - 1) // COLUMNS
+
+        if row_local:
+            row_length = tl.load(lengths + row0)
+            first_pos = (first % COLUMNS).to(tl.int64) * PAGE_SIZE
+            if (first_pos < row_length) & (first_pos < CONTEXT):
+                row_positions = first_pos + lanes.to(tl.int64) * PAGE_SIZE
+                row_valid = in_table & (row_positions < row_length) & (row_positions < CONTEXT)
+                full, swa = _gather_decode_pages(
+                    request_map, requests, mapping, row0, row_positions, row_valid, STRIDE, MAP_SIZE, PAGE_SIZE
+                )
+            else:
+                full = tl.full((LANES,), 0, tl.int64)
+                swa = tl.full((LANES,), 0, tl.int64)
+        else:
+            row = tl.where(in_table, dest // COLUMNS, 0)
+            positions = (dest % COLUMNS).to(tl.int64) * PAGE_SIZE
+            length = tl.load(lengths + row)
+            valid = in_table & (positions < length) & (positions < CONTEXT)
+            full, swa = _gather_decode_pages(
+                request_map, requests, mapping, row, positions, valid, STRIDE, MAP_SIZE, PAGE_SIZE
+            )
+
+        tl.store(full_pages + dest, full, mask=in_table)
+        tl.store(swa_pages + dest, swa, mask=in_table)
+        if tile * SLOT_LANES < ROWS:
+            rows = tile * SLOT_LANES + tl.arange(0, SLOT_LANES)
+            safe_row = tl.where(rows < ROWS, rows, 0)
+            active = tl.load(lengths + safe_row) > 0
+            slot = tl.where(active, tl.load(write_slots + safe_row), 0).to(tl.int64)
+            translated = tl.load(mapping + tl.where(slot < 0, slot + MAP_SIZE, slot))
+            tl.store(swa_slots + rows, tl.where(active, translated, 0), mask=rows < ROWS)
+
+
+@native(child=_decode_pages_child)
 @triton.jit
 def _decode_pages(
     request_map, requests, lengths, write_slots, mapping, full_pages, swa_pages, swa_slots,
@@ -24,7 +95,7 @@ def _decode_pages(
     ROWS: tl.constexpr, COLUMNS: tl.constexpr, PAGE_SIZE: tl.constexpr,
     LANES: tl.constexpr, SLOT_LANES: tl.constexpr,
 ):
-    decode_pages_child(
+    _decode_pages_child(
         request_map, requests, lengths, write_slots, mapping, full_pages, swa_pages, swa_slots,
         STRIDE, CONTEXT, MAP_SIZE, ROWS, COLUMNS, PAGE_SIZE, LANES, SLOT_LANES,
         tl.program_id(0), tl.num_programs(0),
@@ -55,8 +126,8 @@ def try_decode_pages(backend, batch, metadata):
         return True
     if columns == 0:
         return False
-    # Each tile owns complete 32-byte int32 store granules, except the final tail.
-    lanes = max(8, min(512, triton.next_power_of_2(columns)))
+    _, vectors = get_device_properties()
+    lanes = _decode_page_lanes(rows, columns, vectors)
     slot_lanes = min(lanes, triton.next_power_of_2(rows))
     with record_launch(tensors[:5], tensors[5:]):
         _decode_pages[(triton.cdiv(rows * columns, lanes),)](
