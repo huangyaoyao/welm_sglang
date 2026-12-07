@@ -1073,6 +1073,7 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
         self._npu_router_compute_weight_t = (
             self.gate.weight.to(dtype=dtype).t().contiguous()
         )
+        self._mk_router_weight_view = self.get_npu_router_compute_weight(dtype).t()
 
     def get_npu_router_compute_weight_t(self) -> torch.Tensor:
         assert self._npu_router_compute_weight_t is not None
@@ -1351,7 +1352,8 @@ class Qwen2MoeSparseMoeBlock(nn.Module):
             if _is_npu:
                 router_logits = torch.mm(
                     hidden_states,
-                    self.get_npu_router_compute_weight_t(),
+                    (self._mk_router_weight_view if welm_native_decode_capture_active(forward_batch)
+                     else self.get_npu_router_compute_weight_t()),
                     out_dtype=torch.float32,
                 )
             else:
