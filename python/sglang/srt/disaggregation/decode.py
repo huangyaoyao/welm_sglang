@@ -1717,6 +1717,8 @@ def alloc_for_decode_prealloc(
             else torch.tensor([-1], dtype=torch.int64, device=device)
         )
         extra_kwargs = {}
+        if getattr(allocator, "host_page_reclaim_active", False):
+            extra_kwargs["host_req_slots"] = (req.req_pool_idx,)
         dsv4_unwrap_prealloc = None
         if hasattr(allocator, "c4_attn_allocator"):
             assert req_to_token_pool is not None

@@ -216,6 +216,14 @@ def alloc_paged_token_slots_extend(
             extra_alloc_kwargs["req_to_token_pool"] = batch.req_to_token_pool
         if dsv4_state_lens is not None:
             extra_alloc_kwargs["dsv4_state_lens"] = dsv4_state_lens
+    if (
+        getattr(allocator, "host_page_reclaim_active", False)
+        and batch is not None
+        and not batch.is_dllm()
+    ):
+        extra_alloc_kwargs["host_req_slots"] = tuple(
+            req.req_pool_idx for req in batch.reqs
+        )
 
     out = allocator.alloc_extend(
         prefix_lens,
@@ -511,6 +519,15 @@ def alloc_paged_token_slots_decode(
             extra_alloc_kwargs["req_to_token_pool"] = batch.req_to_token_pool
         if dsv4_state_lens is not None:
             extra_alloc_kwargs["dsv4_state_lens"] = dsv4_state_lens
+    if (
+        getattr(allocator, "host_page_reclaim_active", False)
+        and batch is not None
+        and token_per_req == 1
+        and not batch.model_config.is_encoder_decoder
+    ):
+        extra_alloc_kwargs["host_req_slots"] = tuple(
+            req.req_pool_idx for req in batch.reqs
+        )
 
     out = allocator.alloc_decode(seq_lens, seq_lens_cpu, last_loc, **extra_alloc_kwargs)
 
