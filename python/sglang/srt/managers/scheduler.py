@@ -1394,6 +1394,7 @@ class Scheduler(
     def init_overlap(self):
         self.device_module = torch.get_device_module(self.device)
         self.pd_deferred_release_guard: Optional[DecodeDeferredReleaseGuard] = None
+        self._maybe_enable_welm_host_page_reclaim()
         if (
             _is_npu
             and getattr(
@@ -1469,6 +1470,45 @@ class Scheduler(
 
         self.batch_record_buf = [None] * 2
         self.batch_record_ct = 0
+
+    def _maybe_enable_welm_host_page_reclaim(self):
+        if not (
+            _is_npu
+            and self.server_args.model_execution_backend == "megakernel-native"
+            and self.enable_overlap
+            and getattr(
+                self.model_worker.war_fastpath_runner, "war_required_for_welm", False
+            )
+            and not self.enable_pdmux
+            and not self.server_args.enable_two_batch_overlap
+            and not self.server_args.enable_torch_compile
+            and not envs.SGLANG_ENABLE_OVERLAP_PLAN_STREAM.get()
+            and self.ps.dcp_size == 1
+            and self.ps.attn_cp_size == 1
+            and self.disaggregation_mode != DisaggregationMode.PREFILL
+            and self.decode_offload_manager is None
+            and not self.enable_hisparse
+            and not self.enable_unified_memory
+            and not self.enable_hierarchical_cache
+            and not self.enable_session_radix_cache
+            and not self.server_args.enable_streaming_session
+            and self.dllm_config is None
+            and not self.model_config.is_encoder_decoder
+        ):
+            return
+        from sglang.srt.mem_cache.allocator.swa import SWATokenToKVPoolAllocator
+        from sglang.srt.mem_cache.chunk_cache import SWAChunkCache
+
+        allocator = self.token_to_kv_pool_allocator
+        if (
+            type(self.tree_cache) is SWAChunkCache
+            and type(allocator) is SWATokenToKVPoolAllocator
+            and allocator.page_size > 1
+        ):
+            # Keep both existing stream waits. The host bookkeeping does not
+            # touch KV; each device rewrite still queues on schedule_stream.
+            if allocator.enable_host_page_reclaim():
+                logger.info("WeLM host KV page reclamation enabled")
 
     def maybe_init_ngram_embedding(self):
         self.ngram_embedding_manager = (

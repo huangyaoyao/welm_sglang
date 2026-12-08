@@ -88,7 +88,12 @@ def free_swa_out_of_window_slots(
         free_slots = req_to_token_pool.req_to_token[
             req.req_pool_idx, req.kv.swa_evicted_seqlen : new_swa_evicted_seqlen
         ]
-        token_to_kv_pool_allocator.free_swa(free_slots)
+        if getattr(token_to_kv_pool_allocator, "host_page_reclaim_active", False):
+            token_to_kv_pool_allocator.free_request_segment(
+                free_slots, req.req_pool_idx, req.kv.swa_evicted_seqlen, swa_only=True
+            )
+        else:
+            token_to_kv_pool_allocator.free_swa(free_slots)
         maybe_evict_dsv4_state_on_swa(
             token_to_kv_pool_allocator, req_to_token_pool, req, new_swa_evicted_seqlen
         )
@@ -171,6 +176,9 @@ def release_kv_cache(req: Req, tree_cache: BasePrefixCache, is_insert: bool = Tr
         tree_cache.req_to_token_pool.free_mamba_cache(req)
     # The DSV4-NPU ReqToTokenPool subclass's free() additionally releases the
     # c4/c128 state pages; other ReqToTokenPool subclasses are a no-op here.
+    allocator = tree_cache.token_to_kv_pool_allocator
+    if getattr(allocator, "host_page_reclaim_active", False):
+        allocator.forget_host_request(req.req_pool_idx)
     tree_cache.req_to_token_pool.free(req)
     req.kv = None
 
@@ -198,7 +206,10 @@ def _release_overallocated_kv_indices(
         ]
         # start_p is aligned to the allocator's physical page size above, so it
         # never shares a page with cache_finished_req's tail free in this group.
-        allocator.free_segment(indices_to_free, start_pos=start_p)
+        if getattr(allocator, "host_page_reclaim_active", False):
+            allocator.free_request_segment(indices_to_free, req.req_pool_idx, start_p)
+        else:
+            allocator.free_segment(indices_to_free, start_pos=start_p)
 
 
 def available_and_evictable_str(tree_cache: BasePrefixCache) -> str:

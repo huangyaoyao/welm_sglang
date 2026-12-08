@@ -84,7 +84,13 @@ class ChunkCache(BasePrefixCache):
         kv_indices = self.req_to_token_pool.req_to_token[
             req.req_pool_idx, req.cache_protected_len : kv_len_to_handle
         ]
-        self.token_to_kv_pool_allocator.free(kv_indices)
+        allocator = self.token_to_kv_pool_allocator
+        if getattr(allocator, "host_page_reclaim_active", False):
+            allocator.free_request_segment(
+                kv_indices, req.req_pool_idx, req.cache_protected_len
+            )
+        else:
+            allocator.free(kv_indices)
 
     def cache_unfinished_req(self, req: Req, chunked=False):
         kv_indices = self.req_to_token_pool.req_to_token[
