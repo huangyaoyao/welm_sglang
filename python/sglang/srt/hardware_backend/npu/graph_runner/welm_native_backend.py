@@ -223,11 +223,16 @@ class WelmMegakernelNativeBackend(BaseCudaGraphBackend):
                 if welm_native_decode_capture_active(capture_inputs):
                     from megakernel.native.welm import FIXED_ACCESS_BUILDERS, FIXED_TENSOR_ABIS, FIXED_TILE_PLAN_BUILDERS
 
+                    options = {}
+                    if os.getenv("SGLANG_WELM_MOE_SCHEDULE_EDGES") == "1":
+                        from .welm_schedule_edges import moe_schedule_edges
+
+                        options["schedule_edges"] = moe_schedule_edges
                     with _bind_branch_activations():
                         plan = capture_fixed(
                             forward_fn, directory, prepared=True, tensor_abis=FIXED_TENSOR_ABIS,
                             tile_plan_builders=FIXED_TILE_PLAN_BUILDERS, preserve_sdk_order=False,
-                            access_builders=FIXED_ACCESS_BUILDERS,
+                            access_builders=FIXED_ACCESS_BUILDERS, **options,
                         )
                 else:
                     plan = capture_fixed(forward_fn, directory, prepared=True)
